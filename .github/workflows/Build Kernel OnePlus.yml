@@ -6,7 +6,7 @@ on:
         type: choice
         description: "配置文件//Configuration file"
         required: true
-        default: oneplus_15
+        default: oneplus_ace_3v_b
         options:
           - oneplus_nord_n30_se_5g_v
           - oneplus_10r_v
@@ -124,9 +124,9 @@ on:
         default: ""
       FAST_BUILD:
         type: boolean
-        description: "是否启用极速构建？//Enable ultra-fast build?"
+        description: "是否启用极速构建？保持false才会走 oplus_build_kernel.sh 完整构建(含hmbird/oplus扩展)，true会漏掉kernel_platform/oplus导致刷入后内核panic//Enable ultra-fast build? Keep false to use the full oplus_build_kernel.sh build (includes hmbird/oplus extensions); true skips kernel_platform/oplus and the flashed kernel will panic at boot"
         required: true
-        default: true
+        default: false
       LSM_BBG:
         type: boolean
         description: "是否启用关键分区写入保护模块(BBG)？//Enable critical partition write protection module (BBG)?"
