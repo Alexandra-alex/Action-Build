@@ -800,20 +800,32 @@ jobs:
           check_rejects .
 
       # OGKI转换GKI，无需修改 dtbo 开机
+      # 修正：原条件 PATCHLEVEL >= 6 只放行 6.6+，导致 sm7675(6.1.141) 整个 step 被跳过
       - name: Apply Convert HMBIRD_OGKI to HMBIRD_GKI
-        if: ${{ (fromJSON(env.VERSIONLEVEL) > 6 || (fromJSON(env.VERSIONLEVEL) == 6 && fromJSON(env.PATCHLEVEL) >= 6)) && github.event.inputs.SCHED_HMBIRD == 'false' }}
+        if: ${{ (fromJSON(env.VERSIONLEVEL) > 6 || (fromJSON(env.VERSIONLEVEL) == 6 && fromJSON(env.PATCHLEVEL) >= 1)) && github.event.inputs.SCHED_HMBIRD == 'false' }}
         run: |
           PATCH_DIR="${GITHUB_WORKSPACE}/kernel_workspace/Action-Build/patches"
           cd kernel_workspace/kernel_platform/common
-          for p in ./kernel/sched/hmbird* ./vendor/oplus/kernel/cpu/sched_ext/hmbird*; do
-            [ -d "$p" ] && {
-              echo "源码中风驰代码已经存在，启用二次回退"
-              exit 0
-            }
+          echo "===== 探测 hmbird / sched_ext 形态 ====="
+          ls -d ./kernel/sched/hmbird* ./vendor/oplus/kernel/cpu/sched_ext/hmbird* 2>/dev/null || echo "(源码内未发现 hmbird 目录)"
+          for cfg in ./arch/arm64/configs/vendor/*GKI.config ./arch/arm64/configs/vendor/*gki.config; do
+            [ -f "$cfg" ] || continue
+            echo "--- $cfg"
+            grep -iE "SCHED_CLASS_EXT|HMBIRD|SCHED_EXT" "$cfg" || echo "(该 fragment 无 sched_ext/hmbird 项)"
           done
-          sed -i '1iobj-y += hmbird_patch.o' drivers/Makefile
+          echo "===== 结束探测 ====="
           echo "正在打OGKI转换GKI补丁"
-          patch -p1 -F 3 < "${PATCH_DIR}/hmbird_patch.patch" || true
+          # 顺序修正：必须先 patch 成功、确认 hmbird_patch.c 存在，再改 Makefile。
+          # 否则 patch 失败时 Makefile 仍引用不存在的 .o，会直接编译失败。
+          if patch -p1 -F 3 < "${PATCH_DIR}/hmbird_patch.patch"; then
+            echo "OGKI转换GKI_patch 应用成功"
+            grep -q 'obj-y += hmbird_patch.o' drivers/Makefile || sed -i '1iobj-y += hmbird_patch.o' drivers/Makefile
+          elif [ -f drivers/hmbird_patch.c ]; then
+            echo "补丁部分应用，但 drivers/hmbird_patch.c 已存在，继续"
+            grep -q 'obj-y += hmbird_patch.o' drivers/Makefile || sed -i '1iobj-y += hmbird_patch.o' drivers/Makefile
+          else
+            echo "::warning title=HMBIRD patch 未应用::hmbird_patch.patch 应用失败，已跳过（不阻塞构建）"
+          fi
           echo "OGKI转换GKI_patch完成"
           source $REJ_CHECKER
           check_rejects .
@@ -1150,6 +1162,16 @@ jobs:
             kcfg_set "CONFIG_ANDROID_BINDER_IPC_RUST=m"
           fi
 
+          # 强制 hmbird / sched_ext 内建
+          # 原厂 Image 内含 <hmbird_sched>/hmbird_dir 等字符串，说明是 =y 内建；
+          # 新版源码 fragment 若把它降级为 =m，Image 里就再也搜不到 hmbird，刷入即 panic。
+          if [ "$KERNEL_VERSION" = "6.1" ]; then
+            kcfg_set "CONFIG_SCHED_CLASS_EXT=y"
+            kcfg_set "CONFIG_OPLUS_FEATURE_SCHED_EXT=y"
+            kcfg_set "CONFIG_HMBIRD_SCHED=y"
+            echo "==> 已尝试强制 hmbird/sched_ext 内建（多候选 config 名）"
+          fi
+
       # Custom kernel build time, without adding #1 SMP PREEMPT 自定义内核构建时间，不要加入#1 SMP PREEMPT
       - name: Custom BUILD_TIME
         if: ${{ github.event.inputs.BUILD_TIME != '-1' }}
@@ -1451,6 +1473,25 @@ jobs:
             cp "$image_path" ./AnyKernel3/Image
             cp "$image_path" kernel_workspace/kernel_platform/out/Final-Image-Find/Image
           fi
+
+      # 刷机前硬校验：hmbird 未内建就直接失败，避免产出砖包
+      - name: Verify hmbird in Image
+        run: |
+          IMG=./AnyKernel3/Image
+          [ -f "$IMG" ] || { echo "::error::Image 不存在"; exit 1; }
+          # 注意：二进制文件没有换行，grep -c 只会返回 0/1，必须用 -o 后逐行计数
+          HMB=$(LC_ALL=C grep -ao hmbird "$IMG" | wc -l)
+          TRP=$(LC_ALL=C grep -ao __tracepoint_android_vh "$IMG" | wc -l)
+          KSU=$(LC_ALL=C grep -ao KSU_SUSFS "$IMG" | wc -l)
+          echo "hmbird                    : $HMB    (原厂 70，合格线 >= 30)"
+          echo "__tracepoint_android_vh   : $TRP    (原厂 732)"
+          echo "KSU_SUSFS                 : $KSU"
+          if [ "$HMB" -lt 30 ]; then
+            echo "::error::Image 中 hmbird=$HMB（原厂 70）。hmbird/sched_ext 未内建，刷入必 panic，已中止。"
+            echo "::error::请看 'Apply Convert HMBIRD_OGKI to HMBIRD_GKI' 步骤里的探测输出。"
+            exit 1
+          fi
+          echo "✅ hmbird 校验通过，可以刷入"
 
       - name: Apply KPX and Replace Image
         if: ${{ github.event.inputs.KPM != 'N/A' }}
