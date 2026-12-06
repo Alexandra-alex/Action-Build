@@ -799,6 +799,65 @@ jobs:
           source $REJ_CHECKER
           check_rejects .
 
+      # 源码层侦察：几十秒出结果，避免再白烧 100 分钟
+      # 背景：原厂 Image 比新 Image 多的 32 个 EXPORT_SYMBOL 全部属于 sched_ext/hmbird，
+      #      说明这份 manifest 的内核源码里 sched_ext 核心要么不存在、要么没被编进去。
+      #      以前这里探测的是 common/vendor/...（路径错），vendor 树在 kernel_platform/vendor。
+      - name: Probe sched_ext source
+        if: ${{ env.KERNEL_VERSION == '6.1' }}
+        run: |
+          set +e
+          cd "${GITHUB_WORKSPACE}/kernel_workspace/kernel_platform" || exit 1
+          PAT='scx_get_md_info|scx_sched_rq_stats|scx_irq_work_lastq_ws|__scx_ops_enabled|task_is_scx|non_ext_task|iso_masks|slim_for_app|ext_module_loaded|hmbird_dir'
+          echo "===== 1) sched_ext / hmbird 核心符号在源码中的命中统计 ====="
+          grep -rIohE --exclude-dir=.git --exclude-dir=out --exclude-dir=bazel-out "$PAT" \
+               common msm-kernel vendor 2>/dev/null | sort | uniq -c | sort -rn
+          HIT=$(grep -rIlE --exclude-dir=.git --exclude-dir=out --exclude-dir=bazel-out "$PAT" \
+               common msm-kernel vendor 2>/dev/null | wc -l)
+          echo "包含上述符号的文件数: $HIT"
+          echo "===== 2) 命中文件清单（前 40） ====="
+          grep -rIlE --exclude-dir=.git --exclude-dir=out --exclude-dir=bazel-out "$PAT" \
+               common msm-kernel vendor 2>/dev/null | head -40
+          echo "===== 3) Kconfig 里有没有对应的 config 名 ====="
+          grep -rn --include='Kconfig*' -E '^[[:space:]]*config (SCHED_CLASS_EXT|HMBIRD[A-Z_0-9]*|OPLUS_FEATURE_SCHED_EXT|OPLUS_SCHED_EXT|SCHED_EXT)[[:space:]]*$' \
+               common msm-kernel vendor 2>/dev/null | head -20 || true
+          echo "===== 4) vendor/oplus/kernel/cpu/sched_ext 目录内容 ====="
+          ls -la vendor/oplus/kernel/cpu/sched_ext 2>/dev/null | head -60
+          echo "--- Makefile"
+          sed -n '1,80p' vendor/oplus/kernel/cpu/sched_ext/Makefile 2>/dev/null || echo "(无 Makefile)"
+          echo "--- BUILD.bazel"
+          grep -nE 'name =|srcs|ko_name|kernel_module|\.c' vendor/oplus/kernel/cpu/sched_ext/BUILD.bazel 2>/dev/null | head -40 || echo "(无 BUILD.bazel)"
+          echo "===== 5) 当前 defconfig 中的 sched 相关项 ====="
+          echo "--- common/arch/arm64/configs/gki_defconfig"
+          grep -nE 'SCHED|HMBIRD' common/arch/arm64/configs/gki_defconfig 2>/dev/null | head -60
+          echo "--- msm-kernel/arch/arm64/configs/vendor/"
+          ls msm-kernel/arch/arm64/configs/vendor/ 2>/dev/null
+          echo "--- pineapple_GKI.config"
+          grep -nE 'SCHED|HMBIRD' msm-kernel/arch/arm64/configs/vendor/pineapple_GKI.config 2>/dev/null | head -60
+          echo "===== 6) hmbird vendor hook 头文件 ====="
+          grep -rn --include='*.h' -l 'hmbird_update_load_enable' common vendor msm-kernel 2>/dev/null | head -10
+          echo "===== 7) 只跑 config target，拿到真实 .config（~3 分钟，不用等编译） ====="
+          ./tools/bazel build --lto=thin --pgo=none --//msm-kernel:skip_abl=true --//msm-kernel:skip_abi=true --config=stamp \
+              //msm-kernel:pineapple_gki_config 2>&1 | tail -15 || true
+          CFG=$(find -L bazel-out -path '*pineapple_gki_config/out_dir/.config' 2>/dev/null | head -1)
+          echo "生成的 .config: ${CFG:-(未找到)}"
+          if [ -n "$CFG" ]; then
+            echo "--- 所有含 SCHED 的配置项（这是判断真名的最权威依据）"
+            grep -E '^#?[[:space:]]*CONFIG_.*SCHED' "$CFG" | head -120
+            echo "--- 所有含 OPLUS 的配置项"
+            grep -E '^#?[[:space:]]*CONFIG_OPLUS' "$CFG" | head -120
+            echo "--- 所有含 HMBIRD / SCX 的配置项"
+            grep -iE '^#?[[:space:]]*CONFIG_.*(HMBIRD|SCX)' "$CFG" | head -40
+          fi
+          echo "===== 探测结束 ====="
+          if [ "$HIT" -eq 0 ]; then
+            echo "::error::这份 manifest 的内核源码里不含任何 sched_ext/hmbird 核心符号。"
+            echo "::error::继续编译只会再产出一个刷入即重启的 Image，已提前中止（省 100 分钟）。"
+            echo "::error::下一步：换 manifest 分支/commit，或改回「不替换内核」的 LKM 方案。"
+            exit 1
+          fi
+          echo "✅ 源码里确实有 sched_ext 核心符号，继续编译；请把上面 1)/3)/4) 的输出发给 Little Code Sauce。"
+
       # OGKI转换GKI，无需修改 dtbo 开机
       # 修正：原条件 PATCHLEVEL >= 6 只放行 6.6+，导致 sm7675(6.1.141) 整个 step 被跳过
       - name: Apply Convert HMBIRD_OGKI to HMBIRD_GKI
@@ -806,14 +865,6 @@ jobs:
         run: |
           PATCH_DIR="${GITHUB_WORKSPACE}/kernel_workspace/Action-Build/patches"
           cd kernel_workspace/kernel_platform/common
-          echo "===== 探测 hmbird / sched_ext 形态 ====="
-          ls -d ./kernel/sched/hmbird* ./vendor/oplus/kernel/cpu/sched_ext/hmbird* 2>/dev/null || echo "(源码内未发现 hmbird 目录)"
-          for cfg in ./arch/arm64/configs/vendor/*GKI.config ./arch/arm64/configs/vendor/*gki.config; do
-            [ -f "$cfg" ] || continue
-            echo "--- $cfg"
-            grep -iE "SCHED_CLASS_EXT|HMBIRD|SCHED_EXT" "$cfg" || echo "(该 fragment 无 sched_ext/hmbird 项)"
-          done
-          echo "===== 结束探测 ====="
           echo "正在打OGKI转换GKI补丁"
           # 顺序修正：必须先 patch 成功、确认 hmbird_patch.c 存在，再改 Makefile。
           # 否则 patch 失败时 Makefile 仍引用不存在的 .o，会直接编译失败。
@@ -1474,24 +1525,51 @@ jobs:
             cp "$image_path" kernel_workspace/kernel_platform/out/Final-Image-Find/Image
           fi
 
-      # 刷机前硬校验：hmbird 未内建就直接失败，避免产出砖包
+      # 刷机前硬校验：按「原厂有 / 新内核没有」的 32 个精确导出符号判据
+      # 用 hmbird 子串计数是不可靠的 —— hmbird_patch.c 自己就会往 Image 里塞十几个 "hmbird"，
+      # 上一轮就是靠这个假阳性把 0 个真符号数成了 12 个。
       - name: Verify hmbird in Image
         run: |
           IMG=./AnyKernel3/Image
           [ -f "$IMG" ] || { echo "::error::Image 不存在"; exit 1; }
-          # 注意：二进制文件没有换行，grep -c 只会返回 0/1，必须用 -o 后逐行计数
-          HMB=$(LC_ALL=C grep -ao hmbird "$IMG" | wc -l)
-          TRP=$(LC_ALL=C grep -ao __tracepoint_android_vh "$IMG" | wc -l)
-          KSU=$(LC_ALL=C grep -ao KSU_SUSFS "$IMG" | wc -l)
-          echo "hmbird                    : $HMB    (原厂 70，合格线 >= 30)"
-          echo "__tracepoint_android_vh   : $TRP    (原厂 732)"
-          echo "KSU_SUSFS                 : $KSU"
-          if [ "$HMB" -lt 30 ]; then
-            echo "::error::Image 中 hmbird=$HMB（原厂 70）。hmbird/sched_ext 未内建，刷入必 panic，已中止。"
-            echo "::error::请看 'Apply Convert HMBIRD_OGKI to HMBIRD_GKI' 步骤里的探测输出。"
+          echo "=== 本次构建真实生效的 sched/hmbird 配置（kcfg_set 之后的最终值） ==="
+          CFG=$(find -L kernel_workspace/kernel_platform/bazel-out -path '*pineapple_gki_config/out_dir/.config' 2>/dev/null | head -1)
+          if [ -n "$CFG" ]; then
+            grep -E '^#?[[:space:]]*CONFIG_.*(SCHED_CLASS_EXT|SCHED_EXT|HMBIRD|OPLUS.*SCHED)' "$CFG" | head -40 || echo "(无匹配项 —— 说明这些 config 名在源码里根本不存在，被 olddefconfig 静默丢弃)"
+          else
+            echo "(未找到 .config)"
+          fi
+          echo "=== 原厂内核独有、新内核必须补齐的 sched_ext/hmbird 导出符号 ==="
+          MISS=0
+          for s in scx_get_md_info scx_sched_rq_stats scx_irq_work_lastq_ws __scx_ops_enabled \
+                   task_is_scx non_ext_task iso_masks slim_for_app ext_module_loaded hmbird_dir \
+                   __tracepoint_android_vh_hmbird_init_task \
+                   __tracepoint_android_vh_hmbird_update_load \
+                   __tracepoint_android_vh_hmbird_update_load_enable \
+                   __traceiter_android_vh_hmbird_init_task \
+                   __traceiter_android_vh_hmbird_update_load \
+                   __traceiter_android_vh_hmbird_update_load_enable; do
+            # 二进制无换行，grep -c 只会给 0/1，必须 -o 后 wc -l
+            C=$(LC_ALL=C grep -ao -- "$s" "$IMG" | wc -l)
+            if [ "$C" -gt 0 ]; then
+              printf '  %-48s OK   (%s)\n' "$s" "$C"
+            else
+              printf '  %-48s MISS\n' "$s"
+              MISS=$((MISS+1))
+            fi
+          done
+          echo "缺失符号数: $MISS / 16"
+          echo "--- 参考值（仅供对照，不作为判据）"
+          echo "hmbird 子串出现: $(LC_ALL=C grep -ao hmbird "$IMG" | wc -l)  (原厂 70)"
+          echo "__tracepoint_android_vh 出现: $(LC_ALL=C grep -ao __tracepoint_android_vh "$IMG" | wc -l)  (原厂 732)"
+          echo "KSU_SUSFS 出现: $(LC_ALL=C grep -ao KSU_SUSFS "$IMG" | wc -l)"
+          if [ "$MISS" -gt 0 ]; then
+            echo "::error::Image 缺少 $MISS 个原厂导出符号（sched_ext/hmbird 未内建）。"
+            echo "::error::手机里 /vendor/lib/modules 的 oplus_bsp_sched_ext.ko / sched_assist.ko 会 insmod 失败，刷入必重启，已中止。"
+            echo "::error::请看 'Probe sched_ext source' 步骤的输出，把 1)/3)/4) 三段发回来。"
             exit 1
           fi
-          echo "✅ hmbird 校验通过，可以刷入"
+          echo "✅ sched_ext/hmbird 导出符号齐全，可以刷入"
 
       - name: Apply KPX and Replace Image
         if: ${{ github.event.inputs.KPM != 'N/A' }}
